@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/HessamKaveh/posemargins/actions/workflows/ci.yml/badge.svg)](https://github.com/HessamKaveh/posemargins/actions/workflows/ci.yml) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24465847.svg)](https://doi.org/10.5281/zenodo.24465847) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/HessamKaveh/posemargins/blob/main/examples/quickstart.ipynb)
 
-**`posemargins`** wraps any YOLO11 pose model with **conformal prediction**. Every predicted joint becomes a disc that comes with a statistical guarantee: *with probability ≥ 90 %, all joints of a detected person lie inside their discs*. A robot sharing space with people can use the discs as safety margins. The repo is also a study of **when that guarantee breaks**, and what it takes to repair it.
+**`posemargins`** wraps any YOLO11 pose model with **conformal prediction**. Every predicted joint becomes a disc that comes with a statistical guarantee: *with probability ≥ 90 %, all joints of a detected person lie inside their discs*. A robot sharing space with people can use the discs as safety margins. The repo is also a study of **when that guarantee breaks**, what it takes to repair it, and (new in 2.1) how a robot can **notice without labels** that its margins no longer hold: `CameraWatch` raises an alarm within a few frames when the camera blurs, darkens, fogs or compresses, at about 1 % false alarms.
 
 <p align="center"><img src="results/figures/demo.gif" width="100%"></p>
 
@@ -97,6 +97,81 @@ Reproduce part 2 (~10 min on a 4 GB laptop GPU, plus ~1 min of CPU):
 pip install -e ".[calibrate]" && export COCO_ROOT=/path/to/coco   # val2017/ + annotations/person_keypoints_val2017.json
 python src/yolo_study.py collect && python src/yolo_study.py analyze
 python src/make_demo.py /path/to/MOT17/train/MOT17-09-FRCNN/img1 results/figures/demo.gif 0 50 3
+```
+
+## Part 3: does the robot know when its margins no longer hold?
+
+Part 2 left two holes in the safety case. The guarantee holds only for people the detector finds, and it breaks
+silently when the camera degrades. Part 3 asks whether both can be closed **without labels at run time**. Data:
+YOLO11s-pose on all 2,346 COCO val2017 photos with people (6,352 labelled people, 4,138 of them "near", with a
+box at least 120 px tall). Each photo is seen clean and under 8 corruptions × 3 severities: the 4 of parts 1-2
+and **4 kinds that nothing was designed on** (defocus, fog, overexposure, pixelate). All numbers are means over
+50 random 50/50 splits by image.
+
+<p align="center"><img src="results/figures/watch_demo.gif" width="60%"><br>
+<em>Shipped 90 % discs plus a CameraWatch fitted on clean photos only. When the stream goes out of focus (a
+corruption kind never used in the design), the alarm fires within two frames and names the statistic that moved.</em></p>
+
+| # | Question | Finding |
+|---|---|---|
+| 8 | **How many people does a "90 %" margin really protect?** | **80 %.** Counting missed people as unprotected, the part-2 whole-body calibration protects 79.5 % [77.3, 81.2] of all people on clean photos (85.5 % of near people). |
+| 9 | **Can the end-to-end guarantee be calibrated?** | **Yes.** Lower the detection threshold to 0.05 and count missed calibration people as infinite scores: **90.1 %** [88.4, 92.0] of all people and 90.2 % of near people are detected with every joint inside their discs. The price is bigger discs: ×1.56 for all people, ×1.21 for near people. |
+| 10 | **Does every corruption break it?** | **Yes, even mild ones.** All 24 corrupted conditions drop end-to-end coverage below 90 % (near people). Fog level 1 is the mildest at 89.6 %; pixelation level 2 and 3 make YOLO11s detect nobody. |
+| 11 | **Can a label-free monitor notice?** | **Yes, over a few frames.** `CameraWatch`, fitted on clean photos only, false-alarms on **0.9 %** of clean 10-frame windows and alarms on **85-100 %** of windows in every one of the 24 corrupted conditions, including all 12 unseen ones. Single frames are not enough: the alarm rate is 1-31 % for mild noise, fog and blur. |
+| 12 | **Is every person then protected or warned about?** | **Yes, in at least 98 % of cases** with 10-frame windows (worst case: mild noise, 98.3 %). With single frames it drops to 54 %. |
+
+<p align="center"><img src="results/figures/watch.png" width="100%"></p>
+
+### How CameraWatch works
+
+Eight cheap statistics per frame: six from the image (sharpness, brightness, contrast, noise level, JPEG
+blockiness, saturation) and two from the detector (mean keypoint confidence and top detection score, missing when
+nobody is detected). Each statistic of a new frame gets a **conformal p-value**: its rank among the clean frames.
+The ranks of a window are combined per statistic (Stouffer, with a correction for the shared clean frames), and
+the alarm fires when any statistic leaves a two-sided Bonferroni band. If the clean frames and the new frames are
+exchangeable, the false-alarm rate is at most about the chosen level (1 %). No corrupted image is used anywhere in
+fitting, so "unseen" corruptions are unseen by construction.
+
+```python
+from posemargins import CameraWatch, SafetyMargins, frame_features
+
+sm = SafetyMargins("yolo11s-pose.pt")
+def stats(img):
+    people = sm(img)
+    return frame_features(img, [p.score for p in people], [p.conf for p in people] or None)
+
+watch = CameraWatch(window=10, false_alarm=0.01).fit([stats(f) for f in clean_frames])   # no labels
+for frame in camera:
+    if watch.update(stats(frame)) == "alarm":
+        robot.slow_down()          # margins no longer certified; watch.explain(...) says why
+```
+
+```bash
+posemargins watch-fit --source clean_frames/ --out watch.json           # or a clean video
+posemargins demo --source 0 --watch watch.json --show                   # banner: camera OK / CAMERA ALARM
+```
+
+### What this does not show
+
+- **Detection, not repair.** CameraWatch says *that* the margins no longer hold, not how wide they should be.
+  Repair still needs labelled images from the degraded camera (part 2, finding 6).
+- **It alarms on any change, not only on harmful ones.** A new scene, new lighting or a different background moves
+  the same statistics. Fit it on frames from the robot's own camera and scene; the COCO fit shipped in
+  `posemargins.watch.COCO_WATCH` is a demo.
+- **COCO windows are random photos.** A real camera stream is a correlated video of one scene. That makes the
+  statistics far steadier (good for sensitivity) but breaks the exchangeability that bounds false alarms, so measure
+  the false-alarm rate on a held-out clean recording before relying on it.
+- **Synthetic corruptions**, applied to whole photos at one level per window. Gradual drift (a lens slowly getting
+  dirty) and corruptions that hit only part of the image were not tested.
+- **End-to-end calibration counts only labelled people.** People with no labelled keypoints, and the cost of the
+  extra false detections at threshold 0.05 (more discs, a slower robot), are not measured here.
+
+Reproduce part 3 (~25 min on a 4 GB laptop GPU, plus ~25 min of CPU):
+
+```bash
+export COCO_ROOT=/path/to/coco      # val2017/ + annotations/person_keypoints_val2017.json
+python src/watch_study.py collect && python src/watch_study.py analyze
+python src/watch_study.py figures && python src/watch_study.py demo
 ```
 
 ---
@@ -224,9 +299,11 @@ src/analyze.py      repeated image-level splits, all experiments and figures
 posemargins/calibration.py   Calibration: per-joint (Mondrian) and whole-body conformal margins, save/load
 posemargins/core.py          SafetyMargins (YOLO11 pose + calibration), Person, draw, to_metric (RGB-D)
 posemargins/data.py          COCO-format loading, IoU matching, error collection for calibration
-posemargins/corruptions.py   motion blur, noise, low light, JPEG, occluder (seeded, 3 severities)
-posemargins/cli.py           posemargins demo | calibrate | list
+posemargins/corruptions.py   motion blur, noise, low light, JPEG, occluder + held-out defocus, fog, overexposure, pixelate
+posemargins/watch.py         CameraWatch: label-free conformal camera monitor, frame_features
+posemargins/cli.py           posemargins demo [--watch] | calibrate | watch-fit | list
 src/yolo_study.py            part 2 experiments; writes the shipped calibrations
+src/watch_study.py           part 3: end-to-end coverage, CameraWatch on 24 corrupted conditions
 src/infer.py, src/analyze.py part 1 experiments
 ```
 
@@ -239,10 +316,12 @@ src/infer.py, src/analyze.py part 1 experiments
 - Jocher et al., *Ultralytics YOLO11*, 2024.
 - Milan et al., *MOT16: A Benchmark for Multi-Object Tracking*, 2016 (MOT17 frames in the demo GIF, CC BY-NC-SA 3.0).
 - Hendrycks & Dietterich, *Benchmarking Neural Network Robustness to Common Corruptions and Perturbations*, ICLR 2019.
+- Bates, Candès, Lei, Romano, Sesia, *Testing for outliers with conformal p-values*, Annals of Statistics 2023 (rank-based p-values, as in CameraWatch).
+- Lin et al., *Microsoft COCO: Common Objects in Context*, ECCV 2014 (photos in the part 3 demo GIF, CC BY 4.0 annotations; images under their Flickr licences).
 
 ## Author
 
-Hessam Kaveh — Research Fellow, Italian Institute of Technology (IIT)
+Hessam Kaveh, Research Fellow, Italian Institute of Technology (IIT)
 
 ## Citation
 
@@ -253,7 +332,7 @@ If you use this code, please cite it (metadata in [`CITATION.cff`](CITATION.cff)
   author  = {Kaveh, Hessam},
   title   = {posemargins: conformal safety margins for human keypoints},
   year    = {2026},
-  version = {2.0.0},
+  version = {2.1.0},
   doi     = {10.5281/zenodo.24465847},
   url     = {https://github.com/HessamKaveh/posemargins},
   license = {MIT}

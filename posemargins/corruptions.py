@@ -7,6 +7,8 @@ import cv2
 import numpy as np
 
 CORRUPTIONS = ["motion_blur", "gaussian_noise", "low_light", "jpeg", "occluder"]
+# kinds used only to test the camera monitor (posemargins.watch), never to design or calibrate anything
+HELDOUT = ["defocus_blur", "fog", "overexposure", "pixelate"]
 
 
 def motion_blur(img, s, rng):
@@ -36,6 +38,35 @@ def jpeg(img, s, rng):
     q = [20, 10, 5][s - 1]
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
     return cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+
+
+def defocus_blur(img, s, rng):
+    r = [3, 6, 10][s - 1]
+    k = np.zeros((2 * r + 1, 2 * r + 1), np.float32)
+    cv2.circle(k, (r, r), r, 1.0, -1)
+    return cv2.filter2D(img, -1, k / k.sum())
+
+
+def fog(img, s, rng):
+    # milky haze with a smooth random density, as on a dirty or misted lens
+    a = [0.35, 0.55, 0.75][s - 1]
+    h, w = img.shape[:2]
+    m = cv2.resize(rng.uniform(0.6, 1.0, (4, 4)).astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
+    m = np.clip(m, 0, 1)[..., None] * a
+    x = img.astype(np.float32) * (1 - m) + 215.0 * m
+    return np.clip(x, 0, 255).astype(np.uint8)
+
+
+def overexposure(img, s, rng):
+    g = [1.8, 2.8, 4.0][s - 1]
+    return np.clip(img.astype(np.float32) * g, 0, 255).astype(np.uint8)
+
+
+def pixelate(img, s, rng):
+    f = [4, 8, 14][s - 1]
+    h, w = img.shape[:2]
+    small = cv2.resize(img, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
 
 
 def occluder(img, s, rng, box, patch_src=None):

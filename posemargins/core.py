@@ -38,7 +38,7 @@ class Person:
 
 
 def available_calibrations():
-    return sorted(f[:-5] for f in os.listdir(CAL_DIR) if f.endswith(".json"))
+    return sorted(f[:-5] for f in os.listdir(CAL_DIR) if f.endswith(".json") and not f.startswith("watch_"))
 
 
 def _cal_name(model, mode, alpha):
